@@ -27,6 +27,17 @@ ALLOWED_STATUSES: Tuple[str, ...] = (
 
 EFFORT_LEVELS: Tuple[str, ...] = ("low", "medium", "high")
 
+IDLE_STATES: Tuple[str, ...] = ("CASCADE_RUN_STATUS_IDLE", "RUN_STATE_IDLE")
+
+OPUS_MODEL_IDS: Dict[str, str] = {
+    "low": "MODEL_PLACEHOLDER_M400",
+    "medium": "MODEL_PLACEHOLDER_M401",
+    "high": "MODEL_PLACEHOLDER_M402",
+}
+
+DEFAULT_TRAJECTORY_SOURCE = "CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT"
+DEFAULT_TRAJECTORY_TYPE = "CORTEX_TRAJECTORY_TYPE_CASCADE"
+
 
 def build_prompt(
     files: List[str],
@@ -43,6 +54,7 @@ def build_prompt(
         "CONSTRAINTS:",
         "1. STRICTLY READ-ONLY: Do NOT edit, create, delete, compile, or install any files.",
         "2. CONTEXT-MODE HOOK: `read_file` has an 8 KB (~200-line) cutoff per call. Always pass `StartLine` and `EndLine` in ~180-line slices (in parallel where possible) so you inspect EVERY SINGLE LINE of each file without triggering hook denials.",
+        "3. OUTPUT PLACEMENT: Write the COMPLETE audit starting on Line 1 with the exact verdict string in your final assistant message (not only inside a `send_message` tool call).",
         "",
     ]
     if refs:
@@ -140,6 +152,17 @@ def summarize_transcript(rows: List[Dict[str, Any]]) -> Tuple[List[str], Optiona
     return models, latest
 
 
+def extract_latest_send_message(rows: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Return synthetic message row from the latest send_message tool call with non-empty Message."""
+    for row in reversed(rows):
+        for tc in reversed(row.get("tool_calls") or []):
+            if tc.get("name") == "send_message":
+                msg = str((tc.get("args") or {}).get("Message") or "").strip()
+                if msg:
+                    return {"content": msg, "model": row.get("model"), "step_index": row.get("step_index")}
+    return None
+
+
 def extract_latest_planner_response(rows: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     """Return the most recent PLANNER_RESPONSE entry that has non-empty content."""
     for row in reversed(rows):
@@ -149,19 +172,19 @@ def extract_latest_planner_response(rows: List[Dict[str, Any]]) -> Optional[Dict
 
 
 def ls_rpc(method: str, payload: Dict[str, Any]) -> Dict[str, Any]:
-    """Call Antigravity's local Connect HTTP+JSON ConversationService."""
+    """Call Antigravity's local Connect HTTP+JSON LanguageServerService."""
     addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
     token = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
     if not addr or not token:
         raise RuntimeError("Missing ANTIGRAVITY_LS_ADDRESS or ANTIGRAVITY_CSRF_TOKEN in environment")
-    url = f"http://{addr}/product.v1.ConversationService/{method}"
+    url = f"http://{addr}/exa.language_server_pb.LanguageServerService/{method}"
     req = urllib.request.Request(
         url,
         data=json.dumps(payload).encode("utf-8"),
         headers={
             "Content-Type": "application/json",
             "Connect-Protocol-Version": "1",
-            "x-antigravity-csrf-token": token,
+            "x-codeium-csrf-token": token,
         },
         method="POST",
     )
@@ -173,41 +196,93 @@ def ls_rpc(method: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         raise RuntimeError(f"HTTP {exc.code} on {method}: {body}") from exc
 
 
-def create_conversation_rpc(
+def resolve_opus_model_id(
+    effort: str,
+    rpc_fn: Callable[[str, Dict[str, Any]], Dict[str, Any]] = ls_rpc,
+) -> str:
+    """Resolve the live LanguageServer enum ID for Claude Opus 5.5 at the given effort."""
+    target_label = f"Claude Opus 5.5 ({effort.capitalize()})"
+    try:
+        data = rpc_fn("GetCascadeModelConfigData", {})
+    except RuntimeError:
+        return OPUS_MODEL_IDS[effort]
+    for cfg in data.get("clientModelConfigs", []):
+        if cfg.get("label") == target_label:
+            model_id = (cfg.get("modelOrAlias") or {}).get("model")
+            if model_id:
+                return str(model_id)
+    raise RuntimeError(f"Model {target_label!r} not returned by GetCascadeModelConfigData")
+
+
+def extract_response_models(gen_meta: Dict[str, Any]) -> List[str]:
+    """Return sorted responseModel names recorded by GetCascadeTrajectoryGeneratorMetadata."""
+    models = set()
+    for entry in gen_meta.get("generatorMetadata", []):
+        if isinstance(entry, dict):
+            cm = entry.get("chatModel") or {}
+            rm = cm.get("responseModel") or cm.get("modelName")
+            if rm:
+                models.add(str(rm))
+    return sorted(models)
+
+
+def create_subagent_rpc(
     prompt_text: str,
-    model: str,
-    title: str,
+    effort: str,
     tags: List[str],
+    parent_id: Optional[str] = None,
+    detached: bool = False,
     rpc_fn: Callable[[str, Dict[str, Any]], Dict[str, Any]] = ls_rpc,
 ) -> Dict[str, Any]:
-    """Create an Antigravity conversation, retrying once without projectId on HTTP 400."""
-    payload: Dict[str, Any] = {
-        "title": title,
-        "model": model,
-        "tags": tags,
-        "prompt": [{"text": prompt_text}],
+    """Spawn a nested Opus 5.5 subagent via StartCascade + SendUserCascadeMessage."""
+    model_id = resolve_opus_model_id(effort, rpc_fn=rpc_fn)
+    model_slug = f"claude-opus-5-5-{effort}"
+
+    start_payload: Dict[str, Any] = {
+        "source": DEFAULT_TRAJECTORY_SOURCE,
+        "trajectoryType": DEFAULT_TRAJECTORY_TYPE,
+        "requestedModel": model_id,
     }
-    proj = os.environ.get("ANTIGRAVITY_PROJECT_ID", "").strip()
-    if proj:
-        payload["projectId"] = proj
+    if tags:
+        start_payload["tags"] = tags
 
+    resolved_parent: Optional[str] = None
+    if not detached:
+        pid = (parent_id or os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "")).strip()
+        if pid:
+            start_payload["parentConversationId"] = pid
+            resolved_parent = pid
+
+    res = rpc_fn("StartCascade", start_payload)
+    conv_id = res.get("cascadeId") or (res.get("conversation") or {}).get("id")
+    if not conv_id:
+        raise RuntimeError(f"StartCascade did not return cascadeId: {res}")
+
+    send_payload: Dict[str, Any] = {
+        "cascadeId": conv_id,
+        "items": [{"text": prompt_text}],
+        "cascadeConfig": {"plannerConfig": {"planModel": model_id}},
+    }
+    rpc_fn("SendUserCascadeMessage", send_payload)
+
+    nesting_depth: Optional[int] = None
     try:
-        res = rpc_fn("CreateConversation", payload)
-    except RuntimeError as exc:
-        if "projectId" in payload and "HTTP 400" in str(exc):
-            payload.pop("projectId", None)
-            res = rpc_fn("CreateConversation", payload)
-        else:
-            raise
+        meta = rpc_fn("GetConversationMetadata", {"conversationId": conv_id}).get("metadata", {})
+        nesting_depth = meta.get("nestingDepth")
+        if meta.get("parentConversationId"):
+            resolved_parent = meta["parentConversationId"]
+    except RuntimeError:
+        pass
 
-    conv = res.get("conversation", res)
-    conv_id = conv["id"]
     return {
         "ok": True,
         "mode": "rpc",
         "conversationId": conv_id,
         "conversationLink": f"conversation://{conv_id}",
-        "model": model,
+        "parentConversationId": resolved_parent,
+        "nestingDepth": nesting_depth,
+        "model": model_slug,
+        "requestedModel": model_id,
     }
 
 
@@ -282,7 +357,13 @@ def cmd_start(args: argparse.Namespace) -> int:
 
     use_rpc = args.mode == "rpc" or (args.mode == "auto" and rpc_ready)
     if use_rpc:
-        out = create_conversation_rpc(prompt_text, model, title, tags)
+        out = create_subagent_rpc(
+            prompt_text,
+            args.effort,
+            tags,
+            parent_id=args.parent_id,
+            detached=args.detached,
+        )
         print(json.dumps(out, indent=2))
         return 0
 
@@ -291,22 +372,43 @@ def cmd_start(args: argparse.Namespace) -> int:
     return 0 if out.get("statusValid") else 2
 
 
+def extract_latest_step_response(traj: Dict[str, Any]) -> Optional[str]:
+    """Fallback extractor for the latest PLANNER_RESPONSE text from GetCascadeTrajectory."""
+    for step in reversed(traj.get("steps", [])):
+        pr = step.get("plannerResponse") or {}
+        text = pr.get("modifiedResponse") or pr.get("response") or ""
+        if text:
+            return str(text)
+    return None
+
+
 def get_status(
     conv_id: str,
     rpc_fn: Callable[[str, Dict[str, Any]], Dict[str, Any]] = ls_rpc,
     app_data_dir: Optional[pathlib.Path] = None,
 ) -> Dict[str, Any]:
-    """Query GetConversation and inspect local transcript progress."""
-    res = rpc_fn("GetConversation", {"conversationId": conv_id})
-    conv = res.get("conversation", res)
-    state = conv.get("state", {})
+    """Query GetCascadeTrajectory, generator metadata, and local transcript progress."""
+    res = rpc_fn("GetCascadeTrajectory", {"cascadeId": conv_id})
+    traj = res.get("trajectory", {}) if isinstance(res, dict) else {}
+    meta = traj.get("metadata", {}) if isinstance(traj, dict) else {}
+    run_state = res.get("status") if isinstance(res, dict) else None
+
     rows = load_transcript(conv_id, app_data_dir=app_data_dir)
-    models, latest = summarize_transcript(rows)
+    transcript_models, latest = summarize_transcript(rows)
+    server_models: List[str] = []
+    try:
+        server_models = extract_response_models(
+            rpc_fn("GetCascadeTrajectoryGeneratorMetadata", {"cascadeId": conv_id})
+        )
+    except RuntimeError:
+        pass
+    models = sorted(set(transcript_models) | set(server_models))
     return {
         "conversationId": conv_id,
-        "runState": state.get("runState"),
-        "updateTime": state.get("updateTime"),
-        "stepCount": len(rows),
+        "runState": run_state,
+        "parentConversationId": meta.get("parentConversationId"),
+        "nestingDepth": meta.get("nestingDepth"),
+        "stepCount": len(rows) or res.get("numTotalSteps", 0),
         "latestStep": latest,
         "modelsSeen": models,
     }
@@ -321,10 +423,14 @@ def archive_conversation(
     conv_id: str,
     rpc_fn: Callable[[str, Dict[str, Any]], Dict[str, Any]] = ls_rpc,
 ) -> Dict[str, Any]:
-    """Archive an Antigravity conversation via UpdateConversation."""
+    """Archive a cascade via LanguageServerService/UpdateConversationAnnotations."""
     rpc_fn(
-        "UpdateConversation",
-        {"conversationId": conv_id, "annotations": {"archived": True}},
+        "UpdateConversationAnnotations",
+        {
+            "cascadeId": conv_id,
+            "annotations": {"archived": True},
+            "mergeAnnotations": True,
+        },
     )
     return {"ok": True, "conversationId": conv_id, "archived": True}
 
@@ -337,28 +443,44 @@ def collect_result(
     rpc_fn: Callable[[str, Dict[str, Any]], Dict[str, Any]] = ls_rpc,
     app_data_dir: Optional[pathlib.Path] = None,
 ) -> Dict[str, Any]:
-    """Collect the final PLANNER_RESPONSE, validate Line 1, and optionally save/archive."""
-    res = rpc_fn("GetConversation", {"conversationId": conv_id})
-    conv = res.get("conversation", res)
-    run_state = conv.get("state", {}).get("runState")
-    if run_state != "RUN_STATE_IDLE" and not force:
-        raise RuntimeError(f"Conversation {conv_id} is not idle (runState={run_state}); pass --force to collect anyway")
+    """Collect the final PLANNER_RESPONSE, validate Line 1, verify model, and optionally save/archive."""
+    res = rpc_fn("GetCascadeTrajectory", {"cascadeId": conv_id})
+    traj = res.get("trajectory", {}) if isinstance(res, dict) else {}
+    run_state = res.get("status") if isinstance(res, dict) else None
+    if run_state not in IDLE_STATES and not force:
+        raise RuntimeError(f"Subagent {conv_id} is not idle (runState={run_state}); pass --force to collect anyway")
 
     rows = load_transcript(conv_id, app_data_dir=app_data_dir)
     final_msg = extract_latest_planner_response(rows)
-    if not final_msg:
+    content = str(final_msg["content"]).lstrip("\ufeff") if final_msg else (extract_latest_step_response(traj) or "").lstrip("\ufeff")
+    status_line, status_valid = validate_status_line(content)
+    if not status_valid:
+        sent_msg = extract_latest_send_message(rows)
+        if sent_msg:
+            sent_content = str(sent_msg["content"]).lstrip("\ufeff")
+            sent_line, sent_valid = validate_status_line(sent_content)
+            if sent_valid or not content:
+                final_msg = sent_msg
+                content = sent_content
+                status_line, status_valid = sent_line, sent_valid
+    if not content:
         raise RuntimeError(f"No PLANNER_RESPONSE content found for {conv_id} (steps={len(rows)})")
 
-    content = str(final_msg["content"]).lstrip("\ufeff")
-    status_line, status_valid = validate_status_line(content)
-    verified_model = final_msg.get("model")
+    server_models: List[str] = []
+    try:
+        server_models = extract_response_models(
+            rpc_fn("GetCascadeTrajectoryGeneratorMetadata", {"cascadeId": conv_id})
+        )
+    except RuntimeError:
+        pass
+    verified_model = server_models[-1] if server_models else (final_msg.get("model") if final_msg else None)
 
     if out_path:
         dest = pathlib.Path(out_path)
         dest.parent.mkdir(parents=True, exist_ok=True)
         header = (
             f"# OpusCheck Spot-Check Report\n\n"
-            f"> **Native Conversation**: [Open OpusCheck Conversation](conversation://{conv_id})  \n"
+            f"> **Nested Subagent**: [Open OpusCheck Subagent](conversation://{conv_id})  \n"
             f"> **Verified Model**: `{verified_model}`  \n"
             f"> **Run State**: `{run_state}` | **Verdict Line 1**: `{status_line}`\n\n"
             f"---\n\n"
@@ -449,14 +571,23 @@ class OpusCheckSelfTests(unittest.TestCase):
             archived_calls: List[Dict[str, Any]] = []
 
             def fake_rpc(method: str, payload: Dict[str, Any]) -> Dict[str, Any]:
-                if method == "GetConversation":
-                    return {"id": conv_id, "state": {"runState": "RUN_STATE_IDLE", "updateTime": "2026-12-16T00:00:00Z"}}
-                if method == "UpdateConversation":
+                if method == "GetCascadeTrajectory":
+                    return {
+                        "status": "CASCADE_RUN_STATUS_IDLE",
+                        "numTotalSteps": 3,
+                        "trajectory": {"metadata": {"parentConversationId": "parent-1", "nestingDepth": 1}},
+                    }
+                if method == "GetCascadeTrajectoryGeneratorMetadata":
+                    return {"generatorMetadata": [{"chatModel": {"responseModel": "claude-opus-5-5-high"}}]}
+                if method == "UpdateConversationAnnotations":
                     archived_calls.append(payload)
-                    return {"id": conv_id, "annotations": payload["annotations"]}
+                    return {}
                 raise AssertionError(f"Unexpected RPC {method}")
 
             st = get_status(conv_id, rpc_fn=fake_rpc, app_data_dir=root)
+            self.assertEqual(st["runState"], "CASCADE_RUN_STATUS_IDLE")
+            self.assertEqual(st["parentConversationId"], "parent-1")
+            self.assertEqual(st["nestingDepth"], 1)
             self.assertEqual(st["stepCount"], 3)
             self.assertEqual(st["modelsSeen"], ["claude-opus-5-5-high"])
             self.assertTrue(st["latestStep"]["has_content"])
@@ -473,33 +604,73 @@ class OpusCheckSelfTests(unittest.TestCase):
             self.assertIn("conversation://test-conv-123", out_md.read_text(encoding="utf-8"))
             self.assertEqual(len(archived_calls), 1)
             self.assertTrue(archived_calls[0]["annotations"]["archived"])
+            self.assertTrue(archived_calls[0]["mergeAnnotations"])
+
+            # Fallback to send_message payload when nested subagent wraps up with a summary line
+            send_rows = [
+                {
+                    "step_index": 0,
+                    "type": "PLANNER_RESPONSE",
+                    "model": "claude-opus-5-5-low",
+                    "tool_calls": [{"name": "send_message", "args": {"Message": "Pass\n\nAll good."}}],
+                },
+                {
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "model": "claude-opus-5-5-low",
+                    "content": "Sent audit to parent.",
+                },
+            ]
+            (logs / "transcript_full.jsonl").write_text(
+                "\n".join(json.dumps(r) for r in send_rows) + "\n", encoding="utf-8"
+            )
+            col_sent = collect_result(conv_id, rpc_fn=fake_rpc, app_data_dir=root)
+            self.assertTrue(col_sent["statusValid"])
+            self.assertEqual(col_sent["statusLine1"], "Pass")
 
             # Fallback to transcript.jsonl when transcript_full.jsonl is absent
             (logs / "transcript_full.jsonl").unlink()
             (logs / "transcript.jsonl").write_text(json.dumps(rows[2]) + "\n", encoding="utf-8")
             self.assertEqual(len(load_transcript(conv_id, app_data_dir=root)), 1)
 
-    def test_create_conversation_project_id_retry(self) -> None:
-        calls: List[Dict[str, Any]] = []
-        old_proj = os.environ.get("ANTIGRAVITY_PROJECT_ID")
-        os.environ["ANTIGRAVITY_PROJECT_ID"] = "proj-bad"
-        try:
-            def fake_rpc(method: str, payload: Dict[str, Any]) -> Dict[str, Any]:
-                calls.append(dict(payload))
-                if len(calls) == 1:
-                    raise RuntimeError("HTTP 400 on CreateConversation: invalid projectId")
-                return {"conversation": {"id": "conv-ok"}}
+    def test_create_subagent_start_cascade_payloads(self) -> None:
+        calls: List[Tuple[str, Dict[str, Any]]] = []
 
-            res = create_conversation_rpc("prompt", "claude-opus-5-5-high", "Title", ["opus-check"], rpc_fn=fake_rpc)
-            self.assertEqual(len(calls), 2)
-            self.assertIn("projectId", calls[0])
-            self.assertNotIn("projectId", calls[1])
-            self.assertEqual(res["conversationLink"], "conversation://conv-ok")
-        finally:
-            if old_proj is None:
-                os.environ.pop("ANTIGRAVITY_PROJECT_ID", None)
-            else:
-                os.environ["ANTIGRAVITY_PROJECT_ID"] = old_proj
+        def fake_rpc(method: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+            calls.append((method, dict(payload)))
+            if method == "GetCascadeModelConfigData":
+                return {
+                    "clientModelConfigs": [
+                        {"label": "Claude Opus 5.5 (High)", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M402"}}
+                    ]
+                }
+            if method == "StartCascade":
+                return {"cascadeId": "child-ok"}
+            if method == "SendUserCascadeMessage":
+                return {}
+            if method == "GetConversationMetadata":
+                return {"metadata": {"parentConversationId": "parent-abc", "nestingDepth": 1}}
+            raise AssertionError(f"Unexpected RPC {method}")
+
+        res = create_subagent_rpc("audit prompt", "high", ["opus-check"], parent_id="parent-abc", rpc_fn=fake_rpc)
+        methods = [m for m, _ in calls]
+        self.assertEqual(
+            methods,
+            ["GetCascadeModelConfigData", "StartCascade", "SendUserCascadeMessage", "GetConversationMetadata"],
+        )
+        start_body = calls[1][1]
+        self.assertEqual(start_body["parentConversationId"], "parent-abc")
+        self.assertEqual(start_body["source"], DEFAULT_TRAJECTORY_SOURCE)
+        self.assertEqual(start_body["trajectoryType"], DEFAULT_TRAJECTORY_TYPE)
+        self.assertEqual(start_body["requestedModel"], "MODEL_PLACEHOLDER_M402")
+        self.assertEqual(start_body["tags"], ["opus-check"])
+        send_body = calls[2][1]
+        self.assertEqual(send_body["cascadeId"], "child-ok")
+        self.assertEqual(send_body["cascadeConfig"]["plannerConfig"]["planModel"], "MODEL_PLACEHOLDER_M402")
+        self.assertEqual(res["conversationLink"], "conversation://child-ok")
+        self.assertEqual(res["parentConversationId"], "parent-abc")
+        self.assertEqual(res["nestingDepth"], 1)
+        self.assertEqual(res["model"], "claude-opus-5-5-high")
 
 
 def run_self_tests() -> int:
@@ -523,6 +694,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_start.add_argument("--effort", choices=EFFORT_LEVELS, default="high", help="Opus 5.5 effort tier")
     p_start.add_argument("--mode", choices=("auto", "rpc", "cli"), default="auto", help="Execution transport")
     p_start.add_argument("--tags", default="opus-check", help="Comma-separated conversation tags")
+    p_start.add_argument("--parent-id", default=None, help="Parent conversation ID (defaults to ANTIGRAVITY_CONVERSATION_ID)")
+    p_start.add_argument("--detached", action="store_true", help="Omit parentConversationId to spawn unattached")
 
     p_status = sub.add_parser("status", help="Inspect conversation runState and transcript progress")
     p_status.add_argument("--id", required=True, help="Conversation ID")

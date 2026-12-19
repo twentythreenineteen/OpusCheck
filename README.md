@@ -1,6 +1,6 @@
 # OpusCheck
 
-A portable Antigravity skill for running strictly read-only, pre-publish code spot checks via **Claude Opus 5.5** (`claude-opus-5-5-high`), viewable directly inside Antigravity Desktop via native `conversation://<id>` links, with automatic `agy --print` CLI fallback.
+A portable Antigravity skill for running strictly read-only, pre-publish code spot checks via a nested **Claude Opus 5.5** (`claude-opus-5-5-high`) subagent attached to the current conversation via `LanguageServerService/StartCascade`, viewable directly inside Antigravity Desktop via native `conversation://<id>` links, with automatic `agy --print` CLI fallback.
 
 ## Install
 
@@ -48,10 +48,10 @@ Each file is audited across four tenets: **Idiomaticity**, **Maintainability**, 
 
 ## Native Antigravity Links
 
-When started in `rpc` mode (the default inside Antigravity when `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN` are present), `start` and `collect` return a clickable `conversation://<id>` URI so you can open the full Opus 5.5 inspection thread directly in Antigravity Desktop:
+When started in `rpc` mode (the default inside Antigravity when `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN` are present), `start` attaches the child to `$ANTIGRAVITY_CONVERSATION_ID` (pass `--detached` to omit) and returns a clickable `conversation://<id>` URI so you can open the full Opus 5.5 subagent thread directly in Antigravity Desktop:
 
 ```markdown
-[Open Native OpusCheck Conversation](conversation://<conversationId>)
+[Open Nested OpusCheck Subagent](conversation://<conversationId>)
 ```
 
 ## License

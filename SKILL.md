@@ -1,15 +1,17 @@
 ---
 name: opus-check
-description: Run read-only pre-publish code spot checks via Claude Opus 5.5 over Antigravity ConversationService RPC (with agy CLI fallback) and native conversation://<id> links. Use before publishing code, mods, or skills, or when asked for an OpusCheck or final verdict.
+description: Run read-only pre-publish code spot checks via a nested Claude Opus 5.5 subagent over LanguageServerService StartCascade (with agy CLI fallback) and native conversation://<id> links. Use before publishing code, mods, or skills, or when asked for an OpusCheck or final verdict.
 ---
 
 # OpusCheck
 
-Run a strictly read-only, pre-publish quality audit using `claude-opus-5-5-high` in a native Antigravity conversation (`conversation://<id>`), with automatic `agy --print` CLI fallback outside the Desktop App.
+Run a strictly read-only, pre-publish quality audit using `claude-opus-5-5-<effort>` (default `high`) in a nested Antigravity subagent (`conversation://<id>`, attached via `StartCascade`), with automatic `agy --print` CLI fallback outside the Desktop App.
+
+All commands below assume your working directory is this skill folder (otherwise pass the full path to `scripts/opus_check.py`).
 
 ## Workflow
 
-1. **Start the audit.** Launch an isolated Opus 5.5 conversation against target files and optional upstream reference docs:
+1. **Start the audit.** Spawn a nested Opus 5.5 subagent against target files and optional upstream reference docs:
    ```bash
    python scripts/opus_check.py start \
      --files <path1> [<path2>...] \
@@ -17,12 +19,12 @@ Run a strictly read-only, pre-publish quality audit using `claude-opus-5-5-high`
      --criteria "<extra checks>" \
      --effort high
    ```
-   In `auto` mode (default), `start` uses `POST http://$ANTIGRAVITY_LS_ADDRESS/product.v1.ConversationService/CreateConversation` when `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN` are present, and falls back to `agy --print --output-format json --model claude-opus-5-5-<effort>` otherwise.
-2. **Surface the native link and wait.** Immediately link `[Open Native OpusCheck Conversation](conversation://<id>)` from the JSON output. Set a `schedule` timer (30–60s) and poll with:
+   In `auto` mode (default), `start` resolves the live model enum via `GetCascadeModelConfigData`, spawns a nested child via `POST http://$ANTIGRAVITY_LS_ADDRESS/exa.language_server_pb.LanguageServerService/StartCascade` (`parentConversationId` defaults to `$ANTIGRAVITY_CONVERSATION_ID`, header `x-codeium-csrf-token`), and triggers it with `SendUserCascadeMessage`. Pass `--detached` to omit `parentConversationId`, or `--parent-id <id>` to override. Outside Desktop (no LS env vars), it falls back to `agy --print --output-format json --model claude-opus-5-5-<effort>`.
+2. **Surface the native link and wait.** Immediately link `[Open Nested OpusCheck Subagent](conversation://<id>)` from the JSON output. Antigravity delivers a native subagent-idle wakeup message when the child finishes; optionally set a `schedule` timer (30–60s) and poll with:
    ```bash
    python scripts/opus_check.py status --id <conversationId>
    ```
-3. **Collect and verify.** Once `runState` reaches `RUN_STATE_IDLE`, extract the final `PLANNER_RESPONSE`, validate Line 1, and optionally save or archive:
+3. **Collect and verify.** Once `runState` reaches `CASCADE_RUN_STATUS_IDLE`, extract the final `PLANNER_RESPONSE`, validate Line 1, verify `responseModel` from `GetCascadeTrajectoryGeneratorMetadata`, and optionally save or archive:
    ```bash
    python scripts/opus_check.py collect --id <conversationId> --out <report.md> --archive
    ```
@@ -53,6 +55,6 @@ Line 1 of every audit response MUST be exactly one of:
 
 ## Anti-Patterns
 
-- DO NOT treat a `RUN_STATE_RUNNING` transcript as complete; wait for `RUN_STATE_IDLE` before running `collect` (unless explicitly passing `--force`).
+- DO NOT treat a `CASCADE_RUN_STATUS_RUNNING` transcript as complete; wait for `CASCADE_RUN_STATUS_IDLE` (or the native subagent-idle wakeup) before running `collect` (unless explicitly passing `--force`).
 - DO NOT allow the OpusCheck conversation to edit, create, delete, compile, or install files; keep every audit strictly read-only.
 - DO NOT omit `--reference-files` when upstream validator or style guides exist for the audited target.
