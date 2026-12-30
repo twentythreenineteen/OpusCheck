@@ -48,7 +48,7 @@ Each file is audited across four tenets: **Idiomaticity**, **Maintainability**, 
 
 ## Native Antigravity Links
 
-When started in `rpc` mode (the default inside Antigravity when `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN` are present), `start` attaches the child to `$ANTIGRAVITY_CONVERSATION_ID` (pass `--detached` to omit) and returns a clickable `conversation://<id>` URI so you can open the full Opus 5.5 subagent thread directly in Antigravity Desktop:
+When started in `rpc` mode (the default inside Antigravity when `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN` are present), `start` attaches the child to `$ANTIGRAVITY_CONVERSATION_ID` with `subagentDescriptor`, delivers the prompt as `"Message from Parent Agent"` via `SendAgentMessage` (zero `USER_INPUT` steps), enables native `manage_subagents` and bidirectional `send_message`, and returns a clickable `conversation://<id>` URI:
 
 ```markdown
 [Open Nested OpusCheck Subagent](conversation://<conversationId>)

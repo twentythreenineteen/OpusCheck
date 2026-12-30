@@ -15,15 +15,18 @@
 2. **240-Second MCP Timeout Ceiling**: Deep Opus 5.5 reviews that read multi-hundred-line files and upstream standards in ~180-line slices routinely exceed 240 seconds. Synchronous MCP tool calls time out before completion. `StartCascade` + `SendUserCascadeMessage` returns immediately with a nested `cascadeId`, triggers a native parent idle wakeup on completion, and also supports polling via `GetCascadeTrajectory` (`status == "CASCADE_RUN_STATUS_IDLE"`).
 3. **Zero Third-Party Dependencies**: `scripts/opus_check.py` uses only Python 3.8+ standard library modules (`urllib.request`, `json`, `subprocess`, `argparse`, `pathlib`, `unittest`), making the skill portable across Windows, macOS, and Linux without `pip install` or virtual environments.
 
-## Parent Nesting & Required Fields
+## Parent Nesting & Native Subagent Messaging
 
-`StartCascade` requires:
-- `source`: `"CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT"` (omitting it fails with HTTP 400 `CortexTrajectorySource is unspecified`)
-- `trajectoryType`: `"CORTEX_TRAJECTORY_TYPE_CASCADE"`
-- `requestedModel`: live enum ID from `GetCascadeModelConfigData` (fallback `OPUS_MODEL_IDS`)
-- `parentConversationId`: defaults to `$ANTIGRAVITY_CONVERSATION_ID` (pass `--parent-id` to override or `--detached` to omit)
+To match native `invoke_subagent` behavior (so `manage_subagents(Action="list")` shows role/type and built-in `send_message` works in both directions), `start` executes a 3-RPC bootstrap:
 
-`SendUserCascadeMessage` also passes `cascadeConfig.plannerConfig.planModel` set to the same enum ID so the spawned subagent runs on the exact Claude Opus 5.5 effort tier.
+1. **`StartCascade`**:
+   - `source`: `"CORTEX_TRAJECTORY_SOURCE_SUBAGENT"` (or `CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT` when `--detached`)
+   - `trajectoryType`: `"CORTEX_TRAJECTORY_TYPE_CASCADE"`
+   - `requestedModel`: live enum ID from `GetCascadeModelConfigData` (fallback `OPUS_MODEL_IDS`)
+   - `parentConversationId`: defaults to `$ANTIGRAVITY_CONVERSATION_ID` (`--parent-id` overrides, `--detached` omits)
+   - `subagentDescriptor`: `{"typeName": "opus-check", "role": "Opus Code Reviewer"}` (omitted when `--detached`; `sourceMetadata` is intentionally omitted on `StartCascade` to avoid cross-project 403 checks)
+2. **`SendAgentMessage`**: delivers the prompt with `senderId: <parentId>`, `displayTitle: "Message from Parent Agent"`, and `sourceMetadata` from `$ANTIGRAVITY_SOURCE_METADATA` (creating a `SYSTEM_MESSAGE` / `eventType: "agent_message"` step instead of a `USER_INPUT` step).
+3. **Empty `SendUserCascadeMessage` wakeup**: passes `items: []`, `messageOrigin: "AGENT_MESSAGE_ORIGIN_SUBAGENT"`, and `cascadeConfig.plannerConfig.planModel` so the executor initializes with the requested Claude Opus 5.5 tier and drains the queued parent message with zero `USER_INPUT` steps. Follow-up built-in `send_message` calls wake the subagent directly and preserve the model.
 
 ## Optional Future MCP Wrapper Path
 

@@ -19,12 +19,12 @@ All commands below assume your working directory is this skill folder (otherwise
      --criteria "<extra checks>" \
      --effort high
    ```
-   In `auto` mode (default), `start` resolves the live model enum via `GetCascadeModelConfigData`, spawns a nested child via `POST http://$ANTIGRAVITY_LS_ADDRESS/exa.language_server_pb.LanguageServerService/StartCascade` (`parentConversationId` defaults to `$ANTIGRAVITY_CONVERSATION_ID`, header `x-codeium-csrf-token`), and triggers it with `SendUserCascadeMessage`. Pass `--detached` to omit `parentConversationId`, or `--parent-id <id>` to override. Outside Desktop (no LS env vars), it falls back to `agy --print --output-format json --model claude-opus-5-5-<effort>`.
-2. **Surface the native link and wait.** Immediately link `[Open Nested OpusCheck Subagent](conversation://<id>)` from the JSON output. Antigravity delivers a native subagent-idle wakeup message when the child finishes; optionally set a `schedule` timer (30–60s) and poll with:
+   In `auto` mode (default), `start` resolves the live model enum via `GetCascadeModelConfigData`, spawns a nested subagent via `StartCascade` (with `parentConversationId` = `$ANTIGRAVITY_CONVERSATION_ID` and `subagentDescriptor`), delivers the audit as `"Message from Parent Agent"` via `SendAgentMessage`, and wakes the executor with an empty `SendUserCascadeMessage` (zero `USER_INPUT` steps). Pass `--detached` to omit `parentConversationId`, or `--parent-id <id>` / `--role <label>` to customize. Outside Desktop, it falls back to `agy --print --output-format json --model claude-opus-5-5-<effort>`.
+2. **Surface the native link and wait.** Immediately link `[Open Nested OpusCheck Subagent](conversation://<id>)` from the JSON output. The child appears in `manage_subagents(Action="list")` as `type: "opus-check"`, replies natively via `send_message`, and accepts follow-up messages directly via built-in `send_message` (no script polling needed; `status` remains available for programmatic inspection):
    ```bash
    python scripts/opus_check.py status --id <conversationId>
    ```
-3. **Collect and verify.** Once `runState` reaches `CASCADE_RUN_STATUS_IDLE`, extract the final `PLANNER_RESPONSE`, validate Line 1, verify `responseModel` from `GetCascadeTrajectoryGeneratorMetadata`, and optionally save or archive:
+3. **Collect and verify (optional for Markdown export/verification).** Once idle, extract the audit (from `send_message` or `PLANNER_RESPONSE`), validate Line 1, verify `responseModel` from `GetCascadeTrajectoryGeneratorMetadata`, and optionally save or archive:
    ```bash
    python scripts/opus_check.py collect --id <conversationId> --out <report.md> --archive
    ```

@@ -36,7 +36,11 @@ OPUS_MODEL_IDS: Dict[str, str] = {
 }
 
 DEFAULT_TRAJECTORY_SOURCE = "CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT"
+SUBAGENT_TRAJECTORY_SOURCE = "CORTEX_TRAJECTORY_SOURCE_SUBAGENT"
 DEFAULT_TRAJECTORY_TYPE = "CORTEX_TRAJECTORY_TYPE_CASCADE"
+DEFAULT_SUBAGENT_TYPE = "opus-check"
+DEFAULT_SUBAGENT_ROLE = "Opus Code Reviewer"
+PARENT_MESSAGE_TITLE = "Message from Parent Agent"
 
 
 def build_prompt(
@@ -54,7 +58,7 @@ def build_prompt(
         "CONSTRAINTS:",
         "1. STRICTLY READ-ONLY: Do NOT edit, create, delete, compile, or install any files.",
         "2. CONTEXT-MODE HOOK: `read_file` has an 8 KB (~200-line) cutoff per call. Always pass `StartLine` and `EndLine` in ~180-line slices (in parallel where possible) so you inspect EVERY SINGLE LINE of each file without triggering hook denials.",
-        "3. OUTPUT PLACEMENT: Write the COMPLETE audit starting on Line 1 with the exact verdict string in your final assistant message (not only inside a `send_message` tool call).",
+        "3. OUTPUT PLACEMENT: Put the COMPLETE audit starting on Line 1 with the exact verdict string in your `send_message` reply to the parent agent (when spawned as a nested subagent) and/or your final assistant response (when standalone).",
         "",
     ]
     if refs:
@@ -226,44 +230,86 @@ def extract_response_models(gen_meta: Dict[str, Any]) -> List[str]:
     return sorted(models)
 
 
+def parse_tool_source_metadata() -> Optional[Dict[str, Any]]:
+    """Extract clean ToolSourceMetadata from ANTIGRAVITY_SOURCE_METADATA if present."""
+    raw = os.environ.get("ANTIGRAVITY_SOURCE_METADATA", "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    if isinstance(parsed, dict) and isinstance(parsed.get("tool"), dict):
+        return {"tool": parsed["tool"]}
+    return None
+
+
 def create_subagent_rpc(
     prompt_text: str,
     effort: str,
     tags: List[str],
     parent_id: Optional[str] = None,
     detached: bool = False,
+    role: str = DEFAULT_SUBAGENT_ROLE,
+    type_name: str = DEFAULT_SUBAGENT_TYPE,
     rpc_fn: Callable[[str, Dict[str, Any]], Dict[str, Any]] = ls_rpc,
 ) -> Dict[str, Any]:
-    """Spawn a nested Opus 5.5 subagent via StartCascade + SendUserCascadeMessage."""
+    """Spawn a nested Opus 5.5 subagent via StartCascade + SendAgentMessage + empty wakeup."""
     model_id = resolve_opus_model_id(effort, rpc_fn=rpc_fn)
     model_slug = f"claude-opus-5-5-{effort}"
-
-    start_payload: Dict[str, Any] = {
-        "source": DEFAULT_TRAJECTORY_SOURCE,
-        "trajectoryType": DEFAULT_TRAJECTORY_TYPE,
-        "requestedModel": model_id,
-    }
-    if tags:
-        start_payload["tags"] = tags
 
     resolved_parent: Optional[str] = None
     if not detached:
         pid = (parent_id or os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "")).strip()
         if pid:
-            start_payload["parentConversationId"] = pid
             resolved_parent = pid
+
+    start_payload: Dict[str, Any] = {
+        "source": SUBAGENT_TRAJECTORY_SOURCE if resolved_parent else DEFAULT_TRAJECTORY_SOURCE,
+        "trajectoryType": DEFAULT_TRAJECTORY_TYPE,
+        "requestedModel": model_id,
+    }
+    if tags:
+        start_payload["tags"] = tags
+    if resolved_parent:
+        start_payload["parentConversationId"] = resolved_parent
+        start_payload["subagentDescriptor"] = {"typeName": type_name, "role": role}
 
     res = rpc_fn("StartCascade", start_payload)
     conv_id = res.get("cascadeId") or (res.get("conversation") or {}).get("id")
     if not conv_id:
         raise RuntimeError(f"StartCascade did not return cascadeId: {res}")
 
-    send_payload: Dict[str, Any] = {
-        "cascadeId": conv_id,
-        "items": [{"text": prompt_text}],
-        "cascadeConfig": {"plannerConfig": {"planModel": model_id}},
-    }
-    rpc_fn("SendUserCascadeMessage", send_payload)
+    if resolved_parent:
+        msg_payload: Dict[str, Any] = {
+            "recipient": conv_id,
+            "senderId": resolved_parent,
+            "content": prompt_text,
+            "displayTitle": PARENT_MESSAGE_TITLE,
+        }
+        src_meta = parse_tool_source_metadata()
+        if src_meta:
+            msg_payload["sourceMetadata"] = src_meta
+        rpc_fn("SendAgentMessage", msg_payload)
+        # Initialize executor CascadeConfig and drain queued parent message with zero USER_INPUT steps
+        rpc_fn(
+            "SendUserCascadeMessage",
+            {
+                "cascadeId": conv_id,
+                "items": [],
+                "messageOrigin": "AGENT_MESSAGE_ORIGIN_SUBAGENT",
+                "cascadeConfig": {"plannerConfig": {"planModel": model_id}},
+            },
+        )
+    else:
+        rpc_fn(
+            "SendUserCascadeMessage",
+            {
+                "cascadeId": conv_id,
+                "items": [{"text": prompt_text}],
+                "cascadeConfig": {"plannerConfig": {"planModel": model_id}},
+            },
+        )
 
     nesting_depth: Optional[int] = None
     try:
@@ -281,6 +327,8 @@ def create_subagent_rpc(
         "conversationLink": f"conversation://{conv_id}",
         "parentConversationId": resolved_parent,
         "nestingDepth": nesting_depth,
+        "typeName": type_name if resolved_parent else None,
+        "role": role if resolved_parent else None,
         "model": model_slug,
         "requestedModel": model_id,
     }
@@ -363,6 +411,7 @@ def cmd_start(args: argparse.Namespace) -> int:
             tags,
             parent_id=args.parent_id,
             detached=args.detached,
+            role=args.role,
         )
         print(json.dumps(out, indent=2))
         return 0
@@ -646,7 +695,7 @@ class OpusCheckSelfTests(unittest.TestCase):
                 }
             if method == "StartCascade":
                 return {"cascadeId": "child-ok"}
-            if method == "SendUserCascadeMessage":
+            if method in ("SendAgentMessage", "SendUserCascadeMessage"):
                 return {}
             if method == "GetConversationMetadata":
                 return {"metadata": {"parentConversationId": "parent-abc", "nestingDepth": 1}}
@@ -656,21 +705,64 @@ class OpusCheckSelfTests(unittest.TestCase):
         methods = [m for m, _ in calls]
         self.assertEqual(
             methods,
-            ["GetCascadeModelConfigData", "StartCascade", "SendUserCascadeMessage", "GetConversationMetadata"],
+            [
+                "GetCascadeModelConfigData",
+                "StartCascade",
+                "SendAgentMessage",
+                "SendUserCascadeMessage",
+                "GetConversationMetadata",
+            ],
         )
         start_body = calls[1][1]
         self.assertEqual(start_body["parentConversationId"], "parent-abc")
-        self.assertEqual(start_body["source"], DEFAULT_TRAJECTORY_SOURCE)
+        self.assertEqual(start_body["source"], SUBAGENT_TRAJECTORY_SOURCE)
         self.assertEqual(start_body["trajectoryType"], DEFAULT_TRAJECTORY_TYPE)
         self.assertEqual(start_body["requestedModel"], "MODEL_PLACEHOLDER_M402")
+        self.assertEqual(start_body["subagentDescriptor"], {"typeName": DEFAULT_SUBAGENT_TYPE, "role": DEFAULT_SUBAGENT_ROLE})
         self.assertEqual(start_body["tags"], ["opus-check"])
-        send_body = calls[2][1]
-        self.assertEqual(send_body["cascadeId"], "child-ok")
-        self.assertEqual(send_body["cascadeConfig"]["plannerConfig"]["planModel"], "MODEL_PLACEHOLDER_M402")
+        msg_body = calls[2][1]
+        self.assertEqual(msg_body["recipient"], "child-ok")
+        self.assertEqual(msg_body["senderId"], "parent-abc")
+        self.assertEqual(msg_body["content"], "audit prompt")
+        self.assertEqual(msg_body["displayTitle"], PARENT_MESSAGE_TITLE)
+        wake_body = calls[3][1]
+        self.assertEqual(wake_body["cascadeId"], "child-ok")
+        self.assertEqual(wake_body["items"], [])
+        self.assertEqual(wake_body["messageOrigin"], "AGENT_MESSAGE_ORIGIN_SUBAGENT")
+        self.assertEqual(wake_body["cascadeConfig"]["plannerConfig"]["planModel"], "MODEL_PLACEHOLDER_M402")
         self.assertEqual(res["conversationLink"], "conversation://child-ok")
         self.assertEqual(res["parentConversationId"], "parent-abc")
         self.assertEqual(res["nestingDepth"], 1)
+        self.assertEqual(res["typeName"], DEFAULT_SUBAGENT_TYPE)
+        self.assertEqual(res["role"], DEFAULT_SUBAGENT_ROLE)
         self.assertEqual(res["model"], "claude-opus-5-5-high")
+
+    def test_detached_uses_user_cascade_message(self) -> None:
+        calls: List[Tuple[str, Dict[str, Any]]] = []
+
+        def fake_rpc(method: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+            calls.append((method, dict(payload)))
+            if method == "GetCascadeModelConfigData":
+                return {
+                    "clientModelConfigs": [
+                        {"label": "Claude Opus 5.5 (Low)", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M400"}}
+                    ]
+                }
+            if method == "StartCascade":
+                return {"cascadeId": "detached-ok"}
+            if method == "SendUserCascadeMessage":
+                return {}
+            if method == "GetConversationMetadata":
+                return {"metadata": {}}
+            raise AssertionError(f"Unexpected RPC {method}")
+
+        res = create_subagent_rpc("prompt", "low", ["opus-check"], detached=True, rpc_fn=fake_rpc)
+        self.assertEqual([m for m, _ in calls], ["GetCascadeModelConfigData", "StartCascade", "SendUserCascadeMessage", "GetConversationMetadata"])
+        self.assertEqual(calls[1][1]["source"], DEFAULT_TRAJECTORY_SOURCE)
+        self.assertNotIn("parentConversationId", calls[1][1])
+        self.assertNotIn("subagentDescriptor", calls[1][1])
+        self.assertEqual(calls[2][1]["items"], [{"text": "prompt"}])
+        self.assertIsNone(res["parentConversationId"])
 
 
 def run_self_tests() -> int:
@@ -695,6 +787,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_start.add_argument("--mode", choices=("auto", "rpc", "cli"), default="auto", help="Execution transport")
     p_start.add_argument("--tags", default="opus-check", help="Comma-separated conversation tags")
     p_start.add_argument("--parent-id", default=None, help="Parent conversation ID (defaults to ANTIGRAVITY_CONVERSATION_ID)")
+    p_start.add_argument("--role", default=DEFAULT_SUBAGENT_ROLE, help="Subagent role label shown in manage_subagents and replies")
     p_start.add_argument("--detached", action="store_true", help="Omit parentConversationId to spawn unattached")
 
     p_status = sub.add_parser("status", help="Inspect conversation runState and transcript progress")
